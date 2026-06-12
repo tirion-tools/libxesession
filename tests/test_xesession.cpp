@@ -28,6 +28,10 @@ const char* kRingBufferXml = R"XML(
     <data name="statement"><value>SELECT TOP 1 col FROM t</value></data>
     <action name="sql_text" package="sqlserver"><value>EXEC dbo.MyProc @p=1</value></action>
     <action name="database_name" package="sqlserver"><value>MyDb</value></action>
+    <action name="username" package="sqlserver"><value>CORP\arun</value></action>
+    <action name="client_hostname" package="sqlserver"><value>WS-ARUN01</value></action>
+    <action name="client_app_name" package="sqlserver"><value>SSMS 19.3</value></action>
+    <action name="session_id" package="sqlserver"><value>87</value></action>
   </event>
   <event name="query_post_execution_showplan" package="sqlserver" timestamp="2026-05-20T15:00:00.001Z">
     <data name="showplan_xml"><value>&lt;ShowPlanXML xmlns=&quot;x&quot;&gt;&lt;/ShowPlanXML&gt;</value></data>
@@ -68,6 +72,10 @@ void check_event_dispatch() {
     assert(s.statement == "SELECT TOP 1 col FROM t");
     assert(s.sql_text == "EXEC dbo.MyProc @p=1");
     assert(s.database_name == "MyDb");
+    assert(s.username == "CORP\\arun");
+    assert(s.client_hostname == "WS-ARUN01");
+    assert(s.client_app_name == "SSMS 19.3");
+    assert(s.session_id == 87);
 
     // query_post_execution_showplan: XML entity decoding.
     const auto& p = events[1];

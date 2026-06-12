@@ -55,6 +55,15 @@ struct XeEvent {
     int32_t  line_number      = 0;
     int64_t  offset_bytes     = 0;
     int64_t  offset_end_bytes = 0;
+
+    // Per-event identity actions added in v1.3. username / hostname /
+    // app come off sqlserver.username, sqlserver.client_hostname,
+    // sqlserver.client_app_name. session_id off sqlserver.session_id -
+    // currently unused by livesink, reserved for correlation work.
+    std::string username;
+    std::string client_hostname;
+    std::string client_app_name;
+    int64_t session_id = 0;
 };
 
 struct XeSessionOptions {
@@ -72,6 +81,20 @@ struct XeSessionOptions {
 
     int ring_buffer_mb = 64;
     int dispatch_latency_s = 5;
+
+    // Server-side identity predicates added in Calliper v1.3. Folded
+    // into the WHERE clause of every completion event the session
+    // collects, AND-joined. Empty strings are skipped. SQL-quoted at
+    // build time so user-supplied values can't break out of the DDL.
+    std::string login_equals;
+    std::string hostname_contains;
+    std::string app_equals;
+
+    // When true, sets EVENT_RETENTION_MODE = NO_EVENT_LOSS. Default
+    // false matches v1.2 (ALLOW_SINGLE_EVENT_LOSS) - no_event_loss
+    // back-pressures workloads and is opt-in for completeness-critical
+    // audits.
+    bool no_event_loss = false;
 };
 
 class XeSession {

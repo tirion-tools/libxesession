@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <sstream>
 #include <string>
+#include <vector>
 #include <string_view>
 
 namespace xesession {
@@ -137,6 +138,10 @@ void apply_field(XeEvent& ev,
     else if (field_name == "line_number")     ev.line_number    = static_cast<int32_t>(read_int64(value));
     else if (field_name == "offset")          ev.offset_bytes   = read_int64(value);
     else if (field_name == "offset_end")      ev.offset_end_bytes = read_int64(value);
+    else if (field_name == "username")        ev.username        = std::move(value);
+    else if (field_name == "client_hostname") ev.client_hostname = std::move(value);
+    else if (field_name == "client_app_name") ev.client_app_name = std::move(value);
+    else if (field_name == "session_id")      ev.session_id      = read_int64(value);
 }
 
 }  // namespace
@@ -244,21 +249,64 @@ void XeSession::start() {
     // the sink reads it off the event payload directly.
     const std::string completion_actions =
         " (ACTION (sqlserver.sql_text, sqlserver.database_name, "
-        "sqlserver.client_app_name))";
+        "sqlserver.client_app_name, sqlserver.username, "
+        "sqlserver.client_hostname, sqlserver.session_id))";
+
+    // Lift the per-completion-event predicate from the user-supplied
+    // identity filters. SQL-quote single quotes by doubling them so
+    // user input can't break out of the literal.
+    auto sql_lit = [](const std::string& s) {
+        std::string out = "'";
+        for (char c : s) {
+            if (c == '\'') out += "''"; else out.push_back(c);
+        }
+        out += "'";
+        return out;
+    };
+    std::vector<std::string> completion_preds;
+    if (!opts_.login_equals.empty()) {
+        completion_preds.push_back(
+            "sqlserver.username = " + sql_lit(opts_.login_equals));
+    }
+    if (!opts_.hostname_contains.empty()) {
+        completion_preds.push_back(
+            "sqlserver.like_i_sql_unicode_string(sqlserver.client_hostname, "
+            + sql_lit("%" + opts_.hostname_contains + "%") + ")");
+    }
+    if (!opts_.app_equals.empty()) {
+        completion_preds.push_back(
+            "sqlserver.client_app_name = " + sql_lit(opts_.app_equals));
+    }
+    std::string completion_where;
+    if (!completion_preds.empty()) {
+        completion_where = " WHERE (";
+        for (size_t i = 0; i < completion_preds.size(); ++i) {
+            if (i) completion_where += " AND ";
+            completion_where += completion_preds[i];
+        }
+        completion_where += ")";
+    }
 
     if (opts_.rpc_completed)
-        add("ADD EVENT sqlserver.rpc_completed" + completion_actions);
+        add("ADD EVENT sqlserver.rpc_completed" + completion_actions +
+            completion_where);
     if (opts_.sql_batch_completed)
-        add("ADD EVENT sqlserver.sql_batch_completed" + completion_actions);
+        add("ADD EVENT sqlserver.sql_batch_completed" + completion_actions +
+            completion_where);
     if (opts_.sp_statement_completed)
-        add("ADD EVENT sqlserver.sp_statement_completed" + completion_actions);
+        add("ADD EVENT sqlserver.sp_statement_completed" + completion_actions +
+            completion_where);
     if (opts_.query_post_execution_showplan)
         add("ADD EVENT sqlserver.query_post_execution_showplan" +
-            completion_actions);
+            completion_actions + completion_where);
     if (opts_.wait_info) {
         std::ostringstream w;
         w << "ADD EVENT sqlos.wait_info ("
-          << "WHERE (duration > " << opts_.wait_info_min_us << "))";
+          << "WHERE (duration > " << opts_.wait_info_min_us;
+        // Compose the identity predicates onto wait_info too so a
+        // login/host/app filter narrows the same way at the server.
+        for (const auto& p : completion_preds) w << " AND " << p;
+        w << "))";
         add(w.str());
     }
 
@@ -268,7 +316,10 @@ void XeSession::start() {
       << "WITH (MAX_DISPATCH_LATENCY = " << opts_.dispatch_latency_s
       << " SECONDS, STARTUP_STATE = OFF, "
       << "TRACK_CAUSALITY = OFF, "
-      << "EVENT_RETENTION_MODE = ALLOW_SINGLE_EVENT_LOSS)";
+      << "EVENT_RETENTION_MODE = "
+      << (opts_.no_event_loss ? "NO_EVENT_LOSS"
+                              : "ALLOW_SINGLE_EVENT_LOSS")
+      << ")";
 
     conn_.exec(s.str());
     conn_.exec("ALTER EVENT SESSION [" + opts_.name +
