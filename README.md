@@ -19,6 +19,13 @@ Three things every SQL Server XEvent tool ends up rewriting:
 ## Supported events
 
 - `sp_statement_completed`
+- `sql_statement_completed` (off by default): statements of ad hoc batches
+- `query_thread_profile` (off by default): one event per operator and thread
+  when a query ends, with its actual counters (`XeEvent::op`, an
+  `OperatorProfile`); its times never land in the event's `cpu_us` /
+  `duration_us`. It carries only identity actions (session, request,
+  `event_sequence`), and the Text, Database, Object and numeric filters do
+  not apply to it.
 - `sql_batch_completed`
 - `rpc_completed`
 - `query_post_execution_showplan`
@@ -28,6 +35,15 @@ Three things every SQL Server XEvent tool ends up rewriting:
   level 1 before its first request.
 
 `XeSessionOptions` toggles events on/off and sets dispatch latency.
+`plan_handle` adds the `sqlserver.plan_handle` action to the two statement
+completions (`XeEvent::plan_handle`: hex digits as sent, without `0x`), which
+also expose `spills` and `last_row_count`. `target_session_id` limits every
+event to one connection (`sqlserver.session_id = <id>`), for profiling a
+single script run. `sql_text_action = false` drops the `sqlserver.sql_text`
+(batch text) action from the two statement completions, whose `statement`
+field still carries the statement. `sp_statement_completed` also exposes
+`object_type` (code and label, e.g. 8272 `PROC`, 20801 `ADHOC` for dynamic SQL
+and internal statements such as auto-stats `StatMan` queries).
 
 Completion and showplan events capture request IDs and `package0.event_sequence`
 for conservative consumer-side association. Unknown identities remain `-1`.
@@ -74,7 +90,10 @@ sequence also filters any overlap, for example when the file read last was
 rolled away and the read restarts. Holes in the sequence are events dropped
 under load or rolled away unread; `events_lost()` counts them (cumulative
 since `start()`). `finish()` stops the session, which flushes SQL Server's
-buffers to the files, returns the events not yet read and drops the session;
+buffers to the files, returns the events not yet read (at most one batch) and
+drops the session; `drain(keep_going)` does the same but reads batch after
+batch until nothing is left, asking `keep_going()` before each further batch
+(cancellation leaves the rest counted by `events_unread()`);
 `stop()` abandons it. The files stay after the session is dropped (T-SQL
 cannot delete them) until the login's next capture rolls them over;
 `event_file_pattern()` names them so the caller can tell the user.

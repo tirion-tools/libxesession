@@ -771,6 +771,8 @@ std::string event_clause(const std::string& ddl, const std::string& event) {
 void check_server_filters() {
     using F = xesession::ServerFilter;
     auto options = options_with_prefix();
+    options.sql_statement_completed = true;
+    options.query_thread_profile = true;
     options.filters = {
         {F::Field::App, F::Op::NotIn, {"SQLAgent - Job Manager", "sqlcmd"}},
         {F::Field::Text, F::Op::Contains, {"50%_off[x]"}},
@@ -793,8 +795,12 @@ void check_server_filters() {
     for (const Expect& e : {Expect{"sqlserver.rpc_completed", true, true, true, true},
                             Expect{"sqlserver.sql_batch_completed", true, false, true, true},
                             Expect{"sqlserver.sp_statement_completed", true, true, true, true},
+                            // No object_name column: an Object filter would fail the DDL.
+                            Expect{"sqlserver.sql_statement_completed", true, false, true, true},
                             Expect{"sqlserver.login", false, false, false, false},
                             Expect{"sqlserver.query_post_execution_showplan", true, true, true, false},
+                            // Operator counters only: a text or counter filter would drop them all.
+                            Expect{"sqlserver.query_thread_profile", false, false, false, false},
                             Expect{"sqlos.wait_info", true, false, false, false}}) {
         const std::string clause = event_clause(ddl, e.event);
         CHECK(!clause.empty());
@@ -872,6 +878,180 @@ void check_live_filter_change() {
     std::printf("  live filter change OK\n");
 }
 
+// Real events from SQL Server 2019 (15.0.4490), as one event file holds them.
+const char* kSpStatementSample = R"XML(<event name="sp_statement_completed" package="sqlserver" timestamp="2026-11-10T03:54:47.687Z"><data name="source_database_id"><value>7</value></data><data name="object_id"><value>1474102567</value></data><data name="object_type"><value>8272</value><text><![CDATA[PROC]]></text></data><data name="duration"><value>18</value></data><data name="cpu_time"><value>0</value></data><data name="page_server_reads"><value>0</value></data><data name="physical_reads"><value>0</value></data><data name="logical_reads"><value>1</value></data><data name="writes"><value>0</value></data><data name="spills"><value>0</value></data><data name="row_count"><value>0</value></data><data name="last_row_count"><value>1</value></data><data name="nest_level"><value>2</value></data><data name="line_number"><value>1118</value></data><data name="offset"><value>119586</value></data><data name="offset_end"><value>120500</value></data><data name="object_name"><value><![CDATA[]]></value></data><data name="statement"><value><![CDATA[FETCH NEXT FROM details_cursor                 INTO @LicenseRespDetailID, @ReleaseProductID, @ProductContentID, @RecordingProductID,                      @WorkProductID, @WorkCode, @WorkContributorID, @AgreementIPID,                      @Share, @IsBestKnowledge, @SourceTypeNo, @SetTypeNo, @LicenseReference, @RoyaltyRate, @ResponseSource,                      @RoyaltyRateCalculationTypeNo, @LicenseRespStatus, @IssuedDate, @ConfirmationDate;         ]]></value></data><action name="plan_handle" package="sqlserver"><value>050007002705dd5720b6c2389803000001000000000000000000000000000000000000000000000000000000</value></action></event>)XML";
+const char* kSqlStatementSample = R"XML(<event name="sql_statement_completed" package="sqlserver" timestamp="2026-11-10T03:54:47.905Z"><data name="duration"><value>125705117</value></data><data name="cpu_time"><value>410386000</value></data><data name="page_server_reads"><value>0</value></data><data name="physical_reads"><value>3252016</value></data><data name="logical_reads"><value>74060483</value></data><data name="writes"><value>63046</value></data><data name="spills"><value>0</value></data><data name="row_count"><value>0</value></data><data name="last_row_count"><value>5</value></data><data name="line_number"><value>6</value></data><data name="offset"><value>1678</value></data><data name="offset_end"><value>1878</value></data><data name="statement"><value><![CDATA[EXEC [dbo].[LRPGENUPD.ProcessJob] @JobID = 999999, @GenerateWorkflow = 1, @MaxLicenseRequests = 10000]]></value></data><data name="parameterized_plan_handle"><value></value></data><action name="plan_handle" package="sqlserver"><value>0600070042467d1220b758181703000001000000000000000000000000000000000000000000000000000000</value></action></event>)XML";
+const char* kThreadProfileSample = R"XML(<event name="query_thread_profile" package="sqlserver" timestamp="2026-11-10T03:53:53.076Z"><data name="node_id"><value>6</value></data><data name="thread_id"><value>5</value></data><data name="cpu_time_us"><value>16914</value></data><data name="estimated_rows"><value>74623</value></data><data name="total_time_us"><value>62701</value></data><data name="actual_rewinds"><value>0</value></data><data name="actual_rebinds"><value>1</value></data><data name="actual_execution_mode"><value>1</value><text><![CDATA[Batch]]></text></data><data name="actual_rows"><value>856382</value></data><data name="actual_batches"><value>961</value></data><data name="io_reported"><value>true</value></data><data name="actual_logical_reads"><value>0</value></data><data name="actual_physical_reads"><value>0</value></data><data name="actual_page_server_reads"><value>0</value></data><data name="actual_ra_reads"><value>0</value></data><data name="actual_page_server_ra_reads"><value>0</value></data><data name="actual_writes"><value>0</value></data><data name="hpc_reported"><value>false</value></data><data name="hpc_row_count"><value>0</value></data><data name="hpc_kernel_elapsed_us"><value>0</value></data><data name="hpc_host_device_bytes"><value>0</value></data><data name="hpc_device_host_bytes"><value>0</value></data></event>)XML";
+
+// Auto-stats: an internal ADHOC statement whose object_id is a hash.
+const char* kStatManSample = R"XML(<event name="sp_statement_completed" package="sqlserver" timestamp="2026-11-10T03:53:54.532Z"><data name="source_database_id"><value>2</value></data><data name="object_id"><value>867568074</value></data><data name="object_type"><value>20801</value><text><![CDATA[ADHOC]]></text></data><data name="duration"><value>262177</value></data><data name="cpu_time"><value>266000</value></data><data name="page_server_reads"><value>0</value></data><data name="physical_reads"><value>0</value></data><data name="logical_reads"><value>659</value></data><data name="writes"><value>0</value></data><data name="spills"><value>0</value></data><data name="row_count"><value>0</value></data><data name="last_row_count"><value>1</value></data><data name="nest_level"><value>3</value></data><data name="line_number"><value>1</value></data><data name="offset"><value>0</value></data><data name="offset_end"><value>582</value></data><data name="object_name"><value><![CDATA[]]></value></data><data name="statement"><value><![CDATA[SELECT StatMan([SC0]) FROM (SELECT TOP 100 PERCENT [WorkCode] AS [SC0] FROM [dbo].[#WCCache_WorkCodes__________________________________________________________________________________________________0000000485C6] WITH (READUNCOMMITTED)  ORDER BY [SC0] ) AS _MS_UPDSTATS_TBL  OPTION (MAXDOP 1)]]></value></data><action name="plan_handle" package="sqlserver"><value>06000200ca09b6331046640975030000010000004e0000000000000000000000000000000000000000000000</value></action></event>)XML";
+
+std::string with_value(std::string xml, const std::string& name, const std::string& value) {
+    const std::string head = "<data name=\"" + name + "\"><value>";
+    const size_t at = xml.find(head);
+    CHECK(at != std::string::npos);
+    const size_t begin = at + head.size();
+    return xml.replace(begin, xml.find("</value>", begin) - begin, value);
+}
+
+// Operator counters must stay apart from the statement figures.
+void check_profile_events() {
+    // The sample's zero counters get distinct values, so a swapped column shows.
+    std::string profile = kThreadProfileSample;
+    profile = with_value(profile, "actual_rewinds", "2");
+    profile = with_value(profile, "actual_logical_reads", "11");
+    profile = with_value(profile, "actual_physical_reads", "12");
+    profile = with_value(profile, "actual_page_server_reads", "99");
+    profile = with_value(profile, "actual_ra_reads", "13");
+    profile = with_value(profile, "actual_page_server_ra_reads", "98");
+    profile = with_value(profile, "actual_writes", "14");
+    const std::string sp = with_value(kSpStatementSample, "spills", "3");
+    const auto events = xesession::parse_event_xml(profile + "\n" + sp + "\n" + kSqlStatementSample + "\n" +
+                                                   kStatManSample);
+    CHECK(events.size() == 4);
+
+    const auto& p = events[0];
+    CHECK(p.name == "query_thread_profile" && p.op.has_value());
+    const xesession::OperatorProfile& op = *p.op;
+    CHECK(op.node_id == 6 && op.thread_id == 5);
+    CHECK(op.cpu_us == 16914 && op.elapsed_us == 62701);
+    CHECK(op.estimated_rows == 74623 && op.actual_rows == 856382);
+    CHECK(op.rewinds == 2 && op.rebinds == 1 && op.batches == 961);
+    CHECK(op.execution_mode == "Batch");
+    CHECK(op.logical_reads == 11 && op.physical_reads == 12 && op.read_aheads == 13 && op.writes == 14);
+    // Operator time is not statement time.
+    CHECK(p.cpu_us == 0 && p.duration_us == 0 && p.logical_reads == 0 && p.writes == 0 &&
+          p.row_count == 0);
+
+    const auto& s = events[1];
+    CHECK(s.name == "sp_statement_completed" && !s.op);
+    CHECK(s.object_id == 1474102567 && s.object_name.empty());
+    CHECK(s.object_type == 8272 && s.object_type_name == "PROC");
+    CHECK(s.duration_us == 18 && s.cpu_us == 0 && s.logical_reads == 1);
+    CHECK(s.spills == 3 && s.row_count == 0 && s.last_row_count == 1);
+    CHECK(s.nest_level == 2 && s.line_number == 1118);
+    CHECK(s.offset_bytes == 119586 && s.offset_end_bytes == 120500);
+    CHECK(s.statement.rfind("FETCH NEXT FROM details_cursor ", 0) == 0);
+    CHECK(s.plan_handle == "050007002705dd5720b6c2389803000001000000000000000000000000000000000000000000000000000000");
+
+    const auto& q = events[2];
+    CHECK(q.name == "sql_statement_completed" && !q.op);
+    CHECK(q.duration_us == 125705117 && q.cpu_us == 410386000);
+    CHECK(q.physical_reads == 3252016 && q.logical_reads == 74060483 && q.writes == 63046);
+    CHECK(q.spills == 0 && q.row_count == 0 && q.last_row_count == 5);
+    CHECK(q.line_number == 6 && q.offset_bytes == 1678 && q.offset_end_bytes == 1878);
+    CHECK(q.object_id == 0 && q.nest_level == 0);
+    CHECK(q.object_type == 0 && q.object_type_name.empty());  // the batch's: no object_type column
+    CHECK(q.statement == "EXEC [dbo].[LRPGENUPD.ProcessJob] @JobID = 999999, @GenerateWorkflow = 1, "
+                         "@MaxLicenseRequests = 10000");
+    // parameterized_plan_handle (empty here) is a different column.
+    CHECK(q.plan_handle == "0600070042467d1220b758181703000001000000000000000000000000000000000000000000000000000000");
+
+    const auto& m = events[3];
+    CHECK(m.name == "sp_statement_completed" && m.object_type == 20801 && m.object_type_name == "ADHOC");
+    CHECK(m.object_id == 867568074 && m.nest_level == 3 && m.row_count == 0);
+    CHECK(m.statement.rfind("SELECT StatMan([SC0])", 0) == 0);
+    std::printf("  profile events OK\n");
+}
+
+// Profile run: every event carries the target-session predicate; operator records only identity.
+void check_profile_ddl() {
+    using F = xesession::ServerFilter;
+    {
+        FakeConn conn;
+        xesession::XeSession session(conn, options_with_prefix());
+        session.start();
+        const std::string& ddl = conn.executed[2];
+        CHECK(!contains(ddl, "sql_statement_completed") && !contains(ddl, "query_thread_profile"));
+        CHECK(!contains(ddl, "plan_handle") && !contains(ddl, "sqlserver.session_id = "));
+        CHECK(contains(event_clause(ddl, "sqlserver.sp_statement_completed"), "(ACTION (sqlserver.sql_text, "));
+    }
+    {
+        // Without the batch text on statements, request completions keep it.
+        auto options = options_with_prefix();
+        options.sql_text_action = false;
+        FakeConn conn;
+        xesession::XeSession session(conn, options);
+        session.start();
+        const std::string& ddl = conn.executed[2];
+        CHECK(contains(event_clause(ddl, "sqlserver.rpc_completed"), "(ACTION (sqlserver.sql_text, "));
+        CHECK(contains(event_clause(ddl, "sqlserver.sql_batch_completed"), "(ACTION (sqlserver.sql_text, "));
+        CHECK(!contains(event_clause(ddl, "sqlserver.sp_statement_completed"), "sqlserver.sql_text"));
+    }
+    auto options = options_with_prefix();
+    options.owner_prefix = "calliper_profile_";
+    options.target_session_id = 64;
+    options.rpc_completed = false;
+    options.sql_batch_completed = false;
+    options.query_post_execution_showplan = false;
+    options.sql_statement_completed = true;
+    options.query_thread_profile = true;
+    options.plan_handle = true;
+    options.sql_text_action = false;
+    options.filters = {{F::Field::Database, F::Op::Equals, {"Sales"}}};
+    FakeConn conn;
+    xesession::XeSession session(conn, options);
+    session.start();
+    const std::string& ddl = conn.executed[2];
+    CHECK(!contains(ddl, "sqlserver.rpc_completed") && !contains(ddl, "sqlserver.login"));
+    const std::string database = "sqlserver.like_i_sql_unicode_string(sqlserver.database_name, N'Sales')";
+    for (const char* event : {"sqlserver.sp_statement_completed", "sqlserver.sql_statement_completed"}) {
+        const std::string clause = event_clause(ddl, event);
+        CHECK(contains(clause, "(ACTION (sqlserver.database_name, ") && !contains(clause, "sqlserver.sql_text"));
+        CHECK(contains(clause, ", sqlserver.plan_handle)"));
+        CHECK(contains(clause, "package0.event_sequence"));
+        CHECK(contains(clause, "WHERE (sqlserver.session_id = 64 AND sqlserver.session_id <> 87 AND " + database));
+    }
+    const std::string profile = event_clause(ddl, "sqlserver.query_thread_profile");
+    CHECK(contains(profile, "(ACTION (sqlserver.session_id, sqlserver.request_id, package0.event_sequence) "
+                            "WHERE (sqlserver.session_id = 64 AND sqlserver.session_id <> 87))"));
+    CHECK(contains(event_clause(ddl, "sqlos.wait_info"), "sqlserver.session_id = 64 AND "));
+    std::printf("  profile DDL OK\n");
+}
+
+// drain() reads past max_events_per_poll; keep_going() can stop early, leaving the rest unread.
+void check_drain() {
+    const std::string file = "C:\\Log\\" + xesession::event_file_base("calliper_live_", "dev_admin", 1) +
+                             "_0_134355073000000001.xel";
+    FileModel model;
+    for (const auto& [offset, sequence] : std::vector<std::pair<int64_t, int64_t>>{
+             {4096, 1}, {4096, 2}, {8192, 3}, {8192, 4}, {12288, 5}, {12288, 6}, {16384, 7}})
+        model.events.push_back({file, offset,
+            "<event name=\"sp_statement_completed\" package=\"sqlserver\">"
+            "<action name=\"event_sequence\" package=\"package0\"><value>" + std::to_string(sequence) +
+            "</value></action></event>"});
+    auto options = options_with_prefix();
+    options.max_events_per_poll = 3;
+    {
+        FakeConn conn;
+        conn.model = &model;
+        conn.target_data = "<EventFileTarget><File name=\"" + file + "\"/></EventFileTarget>";
+        xesession::XeSession session(conn, options);
+        session.start();
+        const size_t before = conn.executed.size();
+        int asked = 0;
+        CHECK(sequences_are(session.drain([&] { ++asked; return true; }), 1, 7));
+        CHECK(asked == 3);  // before each batch after the first, while behind
+        CHECK(contains(conn.executed[before], "STATE = STOP"));
+        CHECK(contains(conn.executed.back(), "DROP EVENT SESSION"));
+        CHECK(!session.is_running() && session.events_unread() == 0 && session.events_lost() == 0);
+        CHECK(session.drain([] { return true; }).empty());  // already finished
+    }
+    {
+        FakeConn conn;
+        conn.model = &model;
+        conn.target_data = "<EventFileTarget><File name=\"" + file + "\"/></EventFileTarget>";
+        conn.remaining = 3;
+        xesession::XeSession session(conn, options);
+        session.start();
+        int asked = 0;
+        CHECK(sequences_are(session.drain([&] { return ++asked < 2; }), 1, 4));  // cancelled
+        CHECK(asked == 2 && session.events_unread() == 3 && !session.is_running());
+        CHECK(contains(conn.executed.back(), "DROP EVENT SESSION"));
+    }
+    std::printf("  drain OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -889,6 +1069,9 @@ int main() {
     check_parallel_reads();
     check_server_filters();
     check_live_filter_change();
+    check_profile_events();
+    check_profile_ddl();
+    check_drain();
     std::printf("PASS\n");
     return 0;
 }

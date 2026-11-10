@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -27,24 +28,49 @@ public:
     virtual std::vector<std::string> exec_text_rows(const std::string& sql) = 0;
 };
 
+// One query_thread_profile event: one operator on one thread, written when the query ends.
+struct OperatorProfile {
+    uint32_t node_id   = 0;  // the plan's RelOp NodeId
+    uint32_t thread_id = 0;
+    uint64_t actual_rows    = 0;
+    uint64_t estimated_rows = 0;
+    uint64_t cpu_us         = 0;  // cpu_time_us
+    uint64_t elapsed_us     = 0;  // total_time_us
+    uint64_t logical_reads  = 0;
+    uint64_t physical_reads = 0;
+    uint64_t read_aheads    = 0;  // actual_ra_reads
+    uint64_t writes         = 0;
+    uint64_t rebinds        = 0;
+    uint64_t rewinds        = 0;
+    uint64_t batches        = 0;
+    std::string execution_mode;   // "Row" or "Batch"
+};
+
 // One parsed event from the session's event file. Field set varies by event;
 // unset fields stay at their defaults.
 struct XeEvent {
     std::string name;
     std::string timestamp;       // ISO-8601 UTC
 
-    // sp_statement_completed / sql_batch_completed / rpc_completed.
-    // Times are microseconds (XE emits them in us already).
+    // The four completions; XE already reports these in microseconds.
     int64_t cpu_us         = 0;
     int64_t duration_us    = 0;
     int64_t logical_reads  = 0;
     int64_t physical_reads = 0;
     int64_t writes         = 0;
     int64_t row_count      = 0;
+    int64_t last_row_count = 0;  // statement completions: rows of the last result
+    int64_t spills         = 0;  // statement completions: pages spilled to tempdb
     std::string statement;
     std::string sql_text;        // batch text via action
     std::string database_name;
     int64_t database_id    = 0;
+
+    // Hex digits as sent, without "0x"; empty when absent.
+    std::string plan_handle;
+
+    // query_thread_profile only; its times stay here, cpu_us/duration_us stay 0.
+    std::optional<OperatorProfile> op;
 
     // query_post_execution_showplan. A well-formed ShowPlanXML document:
     // the server's nested markup verbatim, or decoded escaped text/CDATA.
@@ -63,6 +89,10 @@ struct XeEvent {
     int32_t  line_number      = 0;
     int64_t  offset_bytes     = 0;
     int64_t  offset_end_bytes = 0;
+    // e.g. 8272 "PROC", 20801 "ADHOC" (dynamic SQL, auto-stats: object_id is a hash).
+    // 0 and empty for sql_statement_completed, which lacks the column.
+    int32_t  object_type      = 0;
+    std::string object_type_name;
 
     // Per-event identity actions added in v1.3. username / hostname /
     // app come off sqlserver.username, sqlserver.client_hostname,
@@ -80,13 +110,12 @@ struct XeEvent {
 // filter passes (AND); In / NotIn match any of their values (OR). A filter
 // applies to the events that carry its field and lets the others through,
 // as Profiler's column filters do:
-//   Login, Host, App, Database   every event
-//   Text (statement text)        every event but login
+//   Login, Host, App             every event
+//   Database                     every event but query_thread_profile
+//   Text (statement text)        every event but login and query_thread_profile
 //   Object                       rpc_completed, sp_statement_completed, showplan
-//   Duration, Cpu                the three completions and showplan
-//   Reads, Writes, Rows          the three completions
-// Text comparisons ignore case and match values literally (LIKE wildcards
-// in a value are escaped). Duration and Cpu are microseconds.
+//   Duration, Cpu                the four completions and showplan
+//   Reads, Writes, Rows          the four completions
 struct ServerFilter {
     enum class Field : std::uint8_t {
         Login, Host, App, Database, Text, Object,      // text
@@ -121,7 +150,19 @@ struct XeSessionOptions {
     bool rpc_completed                 = true;
     bool sql_batch_completed           = true;
     bool sp_statement_completed        = true;
+    bool sql_statement_completed       = false;  // statements of ad hoc batches
+    // Lightweight profiling; on a busy server, pair with target_session_id.
+    bool query_thread_profile          = false;
     bool wait_info                     = true;
+
+    // Adds sqlserver.plan_handle to the statement completions.
+    bool plan_handle = false;
+
+    // sqlserver.sql_text on statement completions; costly when only statements matter.
+    bool sql_text_action = true;
+
+    // Records only this session, on top of the filters.
+    std::optional<int> target_session_id;
 
     // wait_info filter in microseconds. Anything lower floods the capture.
     int64_t wait_info_min_us = 1000;
@@ -225,7 +266,11 @@ public:
     // session is still dropped).
     std::vector<XeEvent> finish();
 
-    // Events still in the files when finish() stopped reading. Not part of
+    // finish() that keeps polling past the stop until no backlog remains or
+    // keep_going() returns false; the rest is counted in events_unread().
+    std::vector<XeEvent> drain(const std::function<bool()>& keep_going);
+
+    // Events still in the files when finish() or drain() stopped reading. Not part of
     // events_lost(): SQL Server recorded them; the capture did not read them.
     int64_t events_unread() const { return events_unread_; }
 

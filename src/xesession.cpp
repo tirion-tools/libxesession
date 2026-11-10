@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -52,22 +53,28 @@ std::string like_literal(const std::string& s) { return sql_literal(like_escape(
 using Field = ServerFilter::Field;
 using Op = ServerFilter::Op;
 
-// The collected events, as far as filters are concerned.
-enum class EventKind : std::uint8_t { Rpc, Batch, Statement, Login, Showplan, Wait };
+// SqlStatement has no object_name; ThreadProfile has no text, database or statement columns.
+enum class EventKind : std::uint8_t {
+    Rpc, Batch, Statement, SqlStatement, Login, Showplan, Wait, ThreadProfile
+};
 
 // Whether `kind` carries the field `field` filters (see ServerFilter).
 bool filter_applies(Field field, EventKind kind) {
+    const bool completion = kind == EventKind::Rpc || kind == EventKind::Batch ||
+                            kind == EventKind::Statement || kind == EventKind::SqlStatement;
     switch (field) {
-    case Field::Login: case Field::Host: case Field::App: case Field::Database:
+    case Field::Login: case Field::Host: case Field::App:
         return true;
+    case Field::Database:
+        return kind != EventKind::ThreadProfile;
     case Field::Text:
-        return kind != EventKind::Login;
+        return kind != EventKind::Login && kind != EventKind::ThreadProfile;
     case Field::Object:
         return kind == EventKind::Rpc || kind == EventKind::Statement || kind == EventKind::Showplan;
     case Field::Duration: case Field::Cpu:
-        return kind != EventKind::Login && kind != EventKind::Wait;
+        return completion || kind == EventKind::Showplan;
     case Field::Reads: case Field::Writes: case Field::Rows:
-        return kind == EventKind::Rpc || kind == EventKind::Batch || kind == EventKind::Statement;
+        return completion;
     }
     return false;
 }
@@ -393,17 +400,45 @@ std::string read_value_after(std::string_view xml, size_t pos,
     return xml_unescape(body);
 }
 
+uint64_t read_uint64(std::string_view s) {
+    return std::strtoull(std::string(s).c_str(), nullptr, 10);
+}
+
+bool apply_operator_field(OperatorProfile& op, const std::string& field_name,
+                          std::string& value) {
+    if      (field_name == "node_id")               op.node_id = static_cast<uint32_t>(read_uint64(value));
+    else if (field_name == "thread_id")             op.thread_id = static_cast<uint32_t>(read_uint64(value));
+    else if (field_name == "actual_rows")           op.actual_rows = read_uint64(value);
+    else if (field_name == "estimated_rows")        op.estimated_rows = read_uint64(value);
+    else if (field_name == "cpu_time_us")           op.cpu_us = read_uint64(value);
+    else if (field_name == "total_time_us")         op.elapsed_us = read_uint64(value);
+    else if (field_name == "actual_logical_reads")  op.logical_reads = read_uint64(value);
+    else if (field_name == "actual_physical_reads") op.physical_reads = read_uint64(value);
+    else if (field_name == "actual_ra_reads")       op.read_aheads = read_uint64(value);
+    else if (field_name == "actual_writes")         op.writes = read_uint64(value);
+    else if (field_name == "actual_rebinds")        op.rebinds = read_uint64(value);
+    else if (field_name == "actual_rewinds")        op.rewinds = read_uint64(value);
+    else if (field_name == "actual_batches")        op.batches = read_uint64(value);
+    else if (field_name == "actual_execution_mode") op.execution_mode = std::move(value);
+    else return false;
+    return true;
+}
+
 // ── Event field dispatch ────────────────────────────────────────────────────
 void apply_field(XeEvent& ev,
                  const std::string& field_name,
                  std::string value,
                  bool /*was_cdata*/) {
+    if (ev.op && apply_operator_field(*ev.op, field_name, value)) return;
     if      (field_name == "cpu_time")        ev.cpu_us         = read_int64(value);
     else if (field_name == "duration")        ev.duration_us    = read_int64(value);
     else if (field_name == "logical_reads")   ev.logical_reads  = read_int64(value);
     else if (field_name == "physical_reads")  ev.physical_reads = read_int64(value);
     else if (field_name == "writes")          ev.writes         = read_int64(value);
     else if (field_name == "row_count")       ev.row_count      = read_int64(value);
+    else if (field_name == "last_row_count")  ev.last_row_count = read_int64(value);
+    else if (field_name == "spills")          ev.spills         = read_int64(value);
+    else if (field_name == "plan_handle")     ev.plan_handle    = std::move(value);
     else if (field_name == "statement")       ev.statement      = std::move(value);
     else if (field_name == "sql_text")        ev.sql_text       = std::move(value);
     else if (field_name == "database_name")   ev.database_name  = std::move(value);
@@ -414,6 +449,7 @@ void apply_field(XeEvent& ev,
     else if (field_name == "opcode")          ev.opcode         = std::move(value);
     else if (field_name == "object_id")       ev.object_id      = read_int64(value);
     else if (field_name == "object_name")     ev.object_name    = std::move(value);
+    else if (field_name == "object_type")     ev.object_type    = static_cast<int32_t>(read_int64(value));
     else if (field_name == "nest_level")      ev.nest_level     = static_cast<int32_t>(read_int64(value));
     else if (field_name == "line_number")     ev.line_number    = static_cast<int32_t>(read_int64(value));
     else if (field_name == "offset")          ev.offset_bytes   = read_int64(value);
@@ -460,6 +496,7 @@ std::vector<XeEvent> parse_event_xml(const std::string& xml) {
         XeEvent ev;
         ev.name      = read_attr(open_tag, "name");
         ev.timestamp = read_attr(open_tag, "timestamp");
+        if (ev.name == "query_thread_profile") ev.op.emplace();
 
         // Scan field blocks (data + action) inside this event.
         size_t scan = open_end + 1;
@@ -489,15 +526,20 @@ std::vector<XeEvent> parse_event_xml(const std::string& xml) {
             bool had_cdata = false;
             const std::string_view field(xml.data() + tag_end + 1, field_end - tag_end - 1);
             std::string value = read_value_after(field, 0, had_cdata);
-            if (fname == "wait_type" || fname == "opcode") {
+            // Enum columns carry a map key and its display text: these keep
+            // the text, object_type keeps both.
+            const bool shows_text = fname == "wait_type" || fname == "opcode" || fname == "actual_execution_mode";
+            if (shows_text || fname == "object_type") {
                 const auto begin = field.find("<text>");
                 const auto end = field.find("</text>", begin == std::string_view::npos ? 0 : begin + 6);
                 if (begin != std::string_view::npos && end != std::string_view::npos) {
-                    auto label = field.substr(begin + 6, end - begin - 6);
-                    if (label.size() >= 12 && label.substr(0, 9) == "<![CDATA[" &&
-                        label.substr(label.size() - 3) == "]]>")
-                        value = std::string(label.substr(9, label.size() - 12));
-                    else value = xml_unescape(label);
+                    auto text = field.substr(begin + 6, end - begin - 6);
+                    std::string label = text.size() >= 12 && text.substr(0, 9) == "<![CDATA[" &&
+                                                text.substr(text.size() - 3) == "]]>"
+                                            ? std::string(text.substr(9, text.size() - 12))
+                                            : xml_unescape(text);
+                    if (shows_text) value = std::move(label);
+                    else ev.object_type_name = std::move(label);
                 }
             }
             if (!fname.empty()) {
@@ -531,18 +573,20 @@ std::vector<std::pair<std::string, std::string>> XeSession::event_clauses() cons
     // The events that carry object_name (sp_statement_completed,
     // query_post_execution_showplan) expose it as a native column;
     // the sink reads it off the event payload directly.
-    const std::string completion_actions =
-        " (ACTION (sqlserver.sql_text, sqlserver.database_name, "
-        "sqlserver.client_app_name, sqlserver.username, "
-        "sqlserver.client_hostname, sqlserver.session_id, sqlserver.request_id, package0.event_sequence)";
+    const std::string identity_actions =
+        "sqlserver.session_id, sqlserver.request_id, package0.event_sequence";
+    const std::string context_actions =
+        "sqlserver.database_name, sqlserver.client_app_name, "
+        "sqlserver.username, sqlserver.client_hostname, " + identity_actions;
+    const std::string completion_actions = "sqlserver.sql_text, " + context_actions;
 
-    // The capture's own polling, catalog lookups and DDL run on this
-    // connection, and parallel reads on connections named after the session;
-    // they are never part of the captured workload. Then every filter on a
-    // field this event carries, quoted so user input can't break out of its
-    // literal.
+    // Target session first (SQL Server tests cheapest, most selective first), then exclude the
+    // capture's own connection. Filter values are quoted so user input can't escape its literal.
     const auto predicates = [&](EventKind kind) {
-        std::string where = "sqlserver.session_id <> " + owner_session_id_;
+        std::string where;
+        if (opts_.target_session_id)
+            where = "sqlserver.session_id = " + std::to_string(*opts_.target_session_id) + " AND ";
+        where += "sqlserver.session_id <> " + owner_session_id_;
         if (!reader_app_.empty())
             where += " AND NOT (sqlserver.like_i_sql_unicode_string(sqlserver.client_app_name, " +
                      like_literal(reader_app_) + "))";
@@ -550,13 +594,21 @@ std::vector<std::pair<std::string, std::string>> XeSession::event_clauses() cons
             if (filter_applies(f.field, kind)) where += " AND " + filter_predicate(f);
         return where;
     };
-    const auto add = [&](const std::string& event, EventKind kind) {
-        clauses.emplace_back(event, "ADD EVENT " + event + completion_actions +
-                                        " WHERE (" + predicates(kind) + "))");
+    const auto add_with = [&](const std::string& event, EventKind kind, const std::string& actions) {
+        clauses.emplace_back(event, "ADD EVENT " + event + " (ACTION (" + actions +
+                                        ") WHERE (" + predicates(kind) + "))");
     };
+    const auto add = [&](const std::string& event, EventKind kind) {
+        add_with(event, kind, completion_actions);
+    };
+    std::string statement_actions = opts_.sql_text_action ? completion_actions : context_actions;
+    if (opts_.plan_handle) statement_actions += ", sqlserver.plan_handle";
     if (opts_.rpc_completed) add("sqlserver.rpc_completed", EventKind::Rpc);
     if (opts_.sql_batch_completed) add("sqlserver.sql_batch_completed", EventKind::Batch);
-    if (opts_.sp_statement_completed) add("sqlserver.sp_statement_completed", EventKind::Statement);
+    if (opts_.sp_statement_completed)
+        add_with("sqlserver.sp_statement_completed", EventKind::Statement, statement_actions);
+    if (opts_.sql_statement_completed)
+        add_with("sqlserver.sql_statement_completed", EventKind::SqlStatement, statement_actions);
     // Logon-trigger statements complete before the session's first request,
     // at the same nest level as module statements. The login event that follows
     // them lets consumers scope them to the login instead of that request.
@@ -565,6 +617,9 @@ std::vector<std::pair<std::string, std::string>> XeSession::event_clauses() cons
         add("sqlserver.login", EventKind::Login);
     if (opts_.query_post_execution_showplan)
         add("sqlserver.query_post_execution_showplan", EventKind::Showplan);
+    // Identity only: no text actions on per-operator records.
+    if (opts_.query_thread_profile)
+        add_with("sqlserver.query_thread_profile", EventKind::ThreadProfile, identity_actions);
     if (opts_.wait_info) {
         // wait_info's duration is the wait's, in milliseconds.
         clauses.emplace_back("sqlos.wait_info",
@@ -1018,6 +1073,10 @@ int64_t XeSession::ms_behind() const {
 }
 
 std::vector<XeEvent> XeSession::finish() {
+    return drain([] { return false; });
+}
+
+std::vector<XeEvent> XeSession::drain(const std::function<bool()>& keep_going) {
     if (!running_) return {};
     std::vector<XeEvent> events;
     try {
@@ -1025,6 +1084,11 @@ std::vector<XeEvent> XeSession::finish() {
         discover_file_pattern();
         conn_.exec("ALTER EVENT SESSION [" + name_ + "] ON SERVER STATE = STOP");
         events = poll();
+        while (backlog_ && keep_going()) {
+            auto batch = poll();
+            events.insert(events.end(), std::make_move_iterator(batch.begin()),
+                          std::make_move_iterator(batch.end()));
+        }
     } catch (...) {
         stop();
         throw;
