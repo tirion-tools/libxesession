@@ -2,7 +2,7 @@
 
 SQL Server Extended Events session driver + event XML parser. Builds the `CREATE EVENT SESSION` DDL, reads the session's event files incrementally, turns the payload into typed events.
 
-Maintained by [Tirion](https://tirion.tools). Used by [Calliper](https://github.com/tirion-tools/calliper). MIT, zero deps.
+Maintained by [Tirion](https://tirion.tools). Used by [Calliper](https://github.com/tirion-tools/calliper). Licensed under MIT with zero external dependencies.
 
 ## Status
 
